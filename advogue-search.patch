@@ -1,0 +1,263 @@
+diff --git a/gchat/chat_tools.py b/gchat/chat_tools.py
+index f937928..547be82 100644
+--- a/gchat/chat_tools.py
++++ b/gchat/chat_tools.py
+@@ -427,9 +427,10 @@ async def search_messages(
+     user_google_email: str,
+     query: Optional[str] = None,
+     space_id: Optional[str] = None,
+-    page_size: int = 25,
++    page_size: int = 100,
+     time_filter: Optional[str] = None,
+-    max_spaces: int = 10,
++    max_spaces: int = 50,
++    max_scan_per_space: int = 500,
+ ) -> str:
+     """
+     Searches for messages in Google Chat spaces by text content and/or time range.
+@@ -442,7 +443,11 @@ async def search_messages(
+                      Examples:
+                        'createTime > "2026-03-18T00:00:00-03:00"'
+                        'createTime > "2026-03-18T00:00:00-03:00" AND createTime < "2026-03-19T00:00:00-03:00"'
+-        max_spaces: Maximum number of spaces to search when space_id is not provided (default 10).
++        max_spaces: Maximum number of spaces to search when space_id is not provided (default 50).
++                    Spaces are searched most recently active first.
++        max_scan_per_space: Maximum messages to page through per space, newest first (default 500).
++                    Text matching happens on every scanned message, so raise this (or add a
++                    time_filter) to reach older history.
+ 
+     Returns:
+         str: A formatted list of messages matching the search criteria.
+@@ -469,21 +474,39 @@ async def search_messages(
+         search_terms.append(time_filter)
+     search_desc = " and ".join(search_terms) if search_terms else "all messages"
+ 
++    scan_cap = max(int(max_scan_per_space or 0), 1)
++    per_page = min(max(int(page_size or 0), 1), 1000)
++    capped_spaces = []
++
++    async def _scan_space(parent: str, semaphore=None) -> List[dict]:
++        collected: List[dict] = []
++        token = None
++        while True:
++            params = {"parent": parent, "pageSize": min(per_page, scan_cap - len(collected)), "orderBy": "createTime desc"}
++            if filter_str:
++                params["filter"] = filter_str
++            if token:
++                params["pageToken"] = token
++            kwargs = {"request_label": f"fetching messages for {parent}", "retries": _SEARCH_MESSAGES_SSL_RETRIES}
++            if semaphore is not None:
++                kwargs["semaphore"] = semaphore
++            resp = await _execute_chat_request(
++                lambda p=params: chat_service.spaces().messages().list(**p), **kwargs
++            )
++            collected.extend(resp.get("messages", []))
++            token = resp.get("nextPageToken")
++            if not token:
++                break
++            if len(collected) >= scan_cap:
++                capped_spaces.append(parent)
++                break
++        return collected
++
+     # If specific space provided, search within that space
+     if space_id:
+         space_id = _normalize_space_resource_name(space_id)
+-        list_params = {
+-            "parent": space_id,
+-            "pageSize": page_size,
+-            "orderBy": "createTime desc",
+-        }
+-        if filter_str:
+-            list_params["filter"] = filter_str
+-        response = await _execute_chat_request(
+-            lambda: chat_service.spaces().messages().list(**list_params),
+-            request_label=f"fetching messages for {space_id}",
+-            retries=_SEARCH_MESSAGES_SSL_RETRIES,
+-        )
++        scanned = await _scan_space(space_id)
++        response = {"messages": scanned}
+         space = await _execute_chat_request(
+             lambda: chat_service.spaces().get(name=space_id),
+             request_label=f"fetching space {space_id}",
+@@ -505,9 +528,11 @@ async def search_messages(
+             )
+             spaces.extend(spaces_response.get("spaces", []))
+             next_page_token = spaces_response.get("nextPageToken")
+-            if len(spaces) >= max_spaces or not next_page_token:
++            if len(spaces) >= 1000 or not next_page_token:
+                 break
+             list_params["pageToken"] = next_page_token
++        # Most recently active spaces first, so the cap drops the stale ones
++        spaces.sort(key=lambda sp: sp.get("lastActiveTime") or "", reverse=True)
+         spaces_to_search = spaces[:max_spaces]
+         fetch_semaphore = asyncio.Semaphore(
+             _SEARCH_MESSAGES_MAX_CONCURRENT_SPACE_FETCHES
+@@ -515,20 +540,7 @@ async def search_messages(
+ 
+         async def fetch_space_messages(space: dict) -> tuple[List[dict], bool]:
+             try:
+-                list_params = {
+-                    "parent": space.get("name"),
+-                    "pageSize": page_size,
+-                    "orderBy": "createTime desc",
+-                }
+-                if filter_str:
+-                    list_params["filter"] = filter_str
+-                response = await _execute_chat_request(
+-                    lambda: chat_service.spaces().messages().list(**list_params),
+-                    request_label=f"fetching messages for {space.get('name')}",
+-                    retries=_SEARCH_MESSAGES_SSL_RETRIES,
+-                    semaphore=fetch_semaphore,
+-                )
+-                msgs = response.get("messages", [])
++                msgs = await _scan_space(space.get("name"), fetch_semaphore)
+                 for msg in msgs:
+                     msg["_space"] = space
+                 return msgs, False
+@@ -559,10 +571,16 @@ async def search_messages(
+                 "Please try again shortly."
+             )
+         if len(spaces) > len(spaces_to_search) or spaces_response.get("nextPageToken"):
+-            context = f"the first {len(spaces_to_search)} accessible spaces"
++            context = f"the {len(spaces_to_search)} most recently active of {len(spaces)}+ accessible spaces"
+         else:
+             context = "all accessible spaces"
+ 
++    if capped_spaces:
++        context += (
++            f" (scan stopped at {scan_cap} newest messages in {len(capped_spaces)} space(s); "
++            "raise max_scan_per_space or add a time_filter to reach older messages)"
++        )
++
+     # Client-side text filtering (text: operator is not supported by the API)
+     if query:
+         query_lower = query.lower()
+@@ -609,8 +627,8 @@ async def search_messages(
+         space_name = space_names.get(msg.get("_space", {}).get("name"), "Unknown Space")
+ 
+         # Truncate long messages
+-        if len(text_content) > 100:
+-            text_content = text_content[:100] + "..."
++        if len(text_content) > 300:
++            text_content = text_content[:300] + "..."
+ 
+         rich_links = _extract_rich_links(msg)
+         links_suffix = "".join(f" [linked: {url}]" for url in rich_links)
+diff --git a/tests/gchat/test_chat_tools.py b/tests/gchat/test_chat_tools.py
+index 04dab87..39c497c 100644
+--- a/tests/gchat/test_chat_tools.py
++++ b/tests/gchat/test_chat_tools.py
+@@ -516,8 +516,8 @@ async def test_search_messages_accepts_bare_space_id(
+ @pytest.mark.parametrize(
+     "space_count, list_extra, expected",
+     [
+-        (3, {}, "the first 2 accessible spaces"),
+-        (2, {"nextPageToken": "next"}, "the first 2 accessible spaces"),
++        (3, {}, "the 2 most recently active of 3+ accessible spaces"),
++        (2, {"nextPageToken": "next"}, "the 2 most recently active of 1000+ accessible spaces"),
+         (2, {}, "all accessible spaces"),
+     ],
+ )
+@@ -636,6 +636,7 @@ async def test_search_messages_pages_spaces_until_max_spaces(mock_resolve):
+             "spaces": [{"name": f"spaces/B{i}"} for i in range(100)],
+             "nextPageToken": "page3",
+         },
++        "page3": {"spaces": [{"name": f"spaces/C{i}"} for i in range(50)]},
+     }
+ 
+     def list_spaces(**kwargs):
+@@ -658,8 +659,8 @@ async def test_search_messages_pages_spaces_until_max_spaces(mock_resolve):
+         max_spaces=150,
+     )
+ 
+-    assert "in the first 150 accessible spaces." in result
+-    assert chat_service.spaces().list.call_count == 2
++    assert "in the 150 most recently active of 250+ accessible spaces." in result
++    assert chat_service.spaces().list.call_count == 3
+     searched = [
+         call.kwargs["parent"]
+         for call in chat_service.spaces().messages().list.call_args_list
+@@ -701,7 +702,7 @@ async def test_search_messages_query_only_filters_client_side_without_api_filter
+     assert "Deploy finished" in result
+     assert "Lunch plans" not in result
+     list_kwargs = chat_service.spaces().messages().list.call_args.kwargs
+-    assert list_kwargs["pageSize"] == 25
++    assert list_kwargs["pageSize"] == 100
+     assert "filter" not in list_kwargs
+ 
+ 
+@@ -1364,3 +1365,73 @@ async def test_search_result_text_cannot_forge_identifier_line(
+         f"- [2025-01-01T00:00:00Z] Test User in 'General': needle {forged}",
+         "  [space_id: spaces/S] [message_id: spaces/S/messages/M]",
+     ]
++
++
++@pytest.mark.asyncio
++@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
++async def test_search_messages_pages_within_a_space_until_scan_cap(mock_resolve):
++    """AdVogue patch: a keyword older than the first page is still found."""
++    mock_resolve.return_value = "Test User"
++    pages = {
++        None: {"messages": [{"name": f"spaces/S/messages/a{i}", "text": "noise", "sender": {}} for i in range(3)], "nextPageToken": "p2"},
++        "p2": {"messages": [{"name": "spaces/S/messages/old", "text": "old deploy note", "sender": {}}], "nextPageToken": "p3"},
++        "p3": {"messages": [{"name": "spaces/S/messages/older", "text": "deploy beyond cap", "sender": {}}]},
++    }
++
++    def list_messages(**kwargs):
++        request = Mock()
++        request.execute.return_value = pages[kwargs.get("pageToken")]
++        return request
++
++    chat_service = Mock()
++    chat_service.spaces().messages().list.side_effect = list_messages
++    chat_service.spaces().get().execute.return_value = {"name": "spaces/S", "displayName": "S"}
++
++    from gchat.chat_tools import search_messages
++
++    result = await _unwrap(search_messages)(
++        chat_service=chat_service,
++        people_service=Mock(),
++        user_google_email="test@example.com",
++        query="deploy",
++        space_id="spaces/S",
++        page_size=3,
++        max_scan_per_space=4,
++    )
++
++    assert "old deploy note" in result
++    assert "deploy beyond cap" not in result
++    assert "scan stopped at 4 newest messages" in result
++
++
++@pytest.mark.asyncio
++@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
++async def test_search_messages_searches_most_recently_active_spaces_first(mock_resolve):
++    """AdVogue patch: max_spaces keeps the most recently active spaces."""
++    mock_resolve.return_value = "Test User"
++    chat_service = Mock()
++    chat_service.spaces().list().execute.return_value = {
++        "spaces": [
++            {"name": "spaces/STALE", "lastActiveTime": "2025-01-01T00:00:00Z"},
++            {"name": "spaces/HOT", "lastActiveTime": "2026-12-15T00:00:00Z"},
++            {"name": "spaces/WARM", "lastActiveTime": "2026-06-01T00:00:00Z"},
++        ]
++    }
++    chat_service.spaces().messages().list().execute.return_value = {"messages": []}
++
++    from gchat.chat_tools import search_messages
++
++    await _unwrap(search_messages)(
++        chat_service=chat_service,
++        people_service=Mock(),
++        user_google_email="test@example.com",
++        query="x",
++        max_spaces=2,
++    )
++
++    searched = [
++        c.kwargs["parent"]
++        for c in chat_service.spaces().messages().list.call_args_list
++        if c.kwargs
++    ]
++    assert searched == ["spaces/HOT", "spaces/WARM"]
